@@ -9,6 +9,7 @@ set -o pipefail
 
 PROVISIONING_REQUESTS="${PROVISIONING_REQUESTS:-}"
 BASE_COLLECTION_PATH=""
+COLLECTED_RESOURCES=()
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -29,14 +30,16 @@ log() {
 collect_resource() {
     local resource="$1"
     local out_file="$2"
-    local flags="${3:--A}"
+    local flags="${3--A}"
+    COLLECTED_RESOURCES+=("${resource}")
     oc get "${resource}" ${flags} -o yaml > "${out_file}" 2>/dev/null || true
 }
 
 collect_resource_wide() {
     local resource="$1"
     local out_file="$2"
-    local flags="${3:--A}"
+    local flags="${3--A}"
+    COLLECTED_RESOURCES+=("${resource}")
     oc get "${resource}" ${flags} -o wide > "${out_file}" 2>/dev/null || true
 }
 
@@ -118,6 +121,7 @@ collect_oran() {
     # HardwareProfiles
     collect_resource hardwareprofiles "${out_dir}/hardwareprofiles.yaml"
     collect_resource_wide hardwareprofiles "${out_dir}/hardwareprofiles.txt"
+    collect_resource firmwarecatalogs.clcm.openshift.io "${out_dir}/firmwarecatalogs.yaml"
 
     # Collect ClusterTemplate namespaces and their associated ConfigMaps
     local ct_namespaces
@@ -140,13 +144,14 @@ collect_acm_mce() {
 
     log "Collecting RHACM/MCE resources"
 
-    collect_resource multiclusterhub "${out_dir}/multiclusterhub.yaml" ""
-    collect_resource multiclusterengine "${out_dir}/multiclusterengine.yaml" ""
+    collect_resource multiclusterhub "${out_dir}/multiclusterhub.yaml"
+    collect_resource multiclusterengine "${out_dir}/multiclusterengine.yaml"
     collect_resource managedclusters "${out_dir}/managedclusters.yaml" ""
     collect_resource_wide managedclusters "${out_dir}/managedclusters.txt" ""
     collect_resource clusterdeployments "${out_dir}/clusterdeployments.yaml"
     collect_resource agentclusterinstalls "${out_dir}/agentclusterinstalls.yaml"
     collect_resource infraenvs "${out_dir}/infraenvs.yaml"
+    collect_resource nmstateconfigs.agent-install.openshift.io "${out_dir}/nmstateconfigs.yaml"
     collect_resource agents "${out_dir}/agents.yaml"
     collect_resource_wide agents "${out_dir}/agents.txt"
     collect_resource clusterimagesets "${out_dir}/clusterimagesets.yaml" ""
@@ -154,6 +159,9 @@ collect_acm_mce() {
     collect_resource provisioning "${out_dir}/provisioning.yaml" ""
     collect_resource clustermanagementaddons "${out_dir}/clustermanagementaddons.yaml" ""
     collect_resource managedclusteraddons "${out_dir}/managedclusteraddons.yaml"
+    collect_resource manifestworks.work.open-cluster-management.io "${out_dir}/manifestworks.yaml"
+    collect_resource klusterletaddonconfigs.agent.open-cluster-management.io "${out_dir}/klusterletaddonconfigs.yaml"
+    collect_resource addondeploymentconfigs.addon.open-cluster-management.io "${out_dir}/addondeploymentconfigs.yaml"
 
     for ns in open-cluster-management open-cluster-management-hub multicluster-engine; do
         collect_ns_resources "${ns}"
@@ -181,6 +189,7 @@ collect_metal3() {
 
     collect_resource baremetalhosts "${out_dir}/baremetalhosts.yaml"
     collect_resource_wide baremetalhosts "${out_dir}/baremetalhosts.txt"
+    collect_resource hardwaredata.metal3.io "${out_dir}/hardwaredata.yaml"
     collect_resource preprovisioningimages "${out_dir}/preprovisioningimages.yaml"
     collect_resource hostfirmwaresettings "${out_dir}/hostfirmwaresettings.yaml"
     collect_resource hostfirmwarecomponents "${out_dir}/hostfirmwarecomponents.yaml"
@@ -213,6 +222,7 @@ collect_gitops() {
     collect_resource applications.argoproj.io "${out_dir}/applications.yaml"
     collect_resource_wide applications.argoproj.io "${out_dir}/applications.txt"
     collect_resource applicationsets.argoproj.io "${out_dir}/applicationsets.yaml"
+    collect_resource appprojects.argoproj.io "${out_dir}/appprojects.yaml"
     collect_resource gitopsclusters "${out_dir}/gitopsclusters.yaml"
     collect_resource placements "${out_dir}/placements.yaml"
     collect_resource placementdecisions "${out_dir}/placementdecisions.yaml"
@@ -233,6 +243,9 @@ collect_policies() {
     collect_resource clustergroupupgrades "${out_dir}/clustergroupupgrades.yaml"
     oc get clustergroupupgrades -A > "${out_dir}/clustergroupupgrades.txt" 2>/dev/null || true
     collect_resource configurationpolicies "${out_dir}/configurationpolicies.yaml"
+    collect_resource placementbindings.policy.open-cluster-management.io "${out_dir}/placementbindings.yaml"
+    collect_resource policysets.policy.open-cluster-management.io "${out_dir}/policysets.yaml"
+    collect_resource operatorpolicies.policy.open-cluster-management.io "${out_dir}/operatorpolicies.yaml"
 
     # Auto-discover ztp-* namespaces
     local ztp_namespaces
@@ -297,24 +310,37 @@ collect_o_cloud_manager() {
 
     log "Collecting O-Cloud Manager resources"
 
-    local operator_ns
-    operator_ns=$(oc get subscriptions.operators.coreos.com -A \
-        -o jsonpath='{range .items[?(@.spec.name=="o-cloud-manager")]}{.metadata.namespace}{end}' \
-        2>/dev/null || echo "")
-
-    if [[ -z "${operator_ns}" ]]; then
-        log "o-cloud-manager subscription not found, skipping"
-        return 0
-    fi
-
-    log "Found o-cloud-manager operator in namespace: ${operator_ns}"
-    collect_ns_resources "${operator_ns}"
-
+    # CRs can exist without an OLM subscription (for example, manual installs).
     collect_resource inventories.ocloud.openshift.io "${out_dir}/inventories.yaml"
     collect_resource locations.ocloud.openshift.io "${out_dir}/locations.yaml"
     collect_resource ocloudsites.ocloud.openshift.io "${out_dir}/ocloudsites.yaml"
     collect_resource resourcepools.ocloud.openshift.io "${out_dir}/resourcepools.yaml"
     collect_resource hardwareplugins.clcm.openshift.io "${out_dir}/hardwareplugins.yaml"
+
+    local operator_namespaces ns
+    operator_namespaces=$({
+        oc get subscriptions.operators.coreos.com -A \
+            -o jsonpath='{range .items[?(@.spec.name=="o-cloud-manager")]}{.metadata.namespace}{"\n"}{end}{range .items[?(@.spec.name=="oran-o2ims")]}{.metadata.namespace}{"\n"}{end}' \
+            2>/dev/null || true
+        oc get inventories.ocloud.openshift.io -A \
+            -o jsonpath='{range .items[*]}{.metadata.namespace}{"\n"}{end}' \
+            2>/dev/null || true
+    } | sort -u)
+    for ns in ${operator_namespaces}; do
+        collect_ns_resources "${ns}"
+    done
+}
+
+collect_olm() {
+    local out_dir="${BASE_COLLECTION_PATH}/olm"
+    mkdir -p "${out_dir}"
+
+    log "Collecting operator installation and upgrade resources"
+
+    local resource
+    for resource in subscriptions clusterserviceversions installplans catalogsources operatorgroups; do
+        collect_resource "${resource}.operators.coreos.com" "${out_dir}/${resource}.yaml"
+    done
 }
 
 collect_assisted_service() {
@@ -332,27 +358,20 @@ collect_crds() {
 
     log "Collecting relevant CRDs"
 
-    local crd_patterns=(
-        "provisioningrequests" "clusterinstances" "clustertemplates"
-        "nodeallocationrequests" "allocatednodes"
-        "hardwaretemplates" "hardwareprofiles"
-        "agentclusterinstalls" "agents.agent-install" "infraenvs"
-        "baremetalhosts" "clusterdeployments" "managedclusters"
-        "policies.policy" "clustergroupupgrades"
-        "nmstateconfigs" "agentserviceconfig" "clusterimagesets"
-        "hostfirmwaresettings" "hostfirmwarecomponents" "firmwareschemas"
-        "preprovisioningimages" "bmceventsubscriptions"
-        "inventories.ocloud" "locations.ocloud" "ocloudsites"
-        "resourcepools.ocloud" "hardwareplugins.clcm"
-    )
-
-    for pattern in "${crd_patterns[@]}"; do
-        for crd in $(oc get crds -o name 2>/dev/null | grep "${pattern}" || true); do
-            local crd_name
-            crd_name=$(basename "${crd}")
-            oc get "${crd}" -o yaml > "${out_dir}/${crd_name}.yaml" 2>/dev/null || true
+    # Match the types requested by the collectors against installed CRDs. This
+    # handles singular names and API-qualified names without a second type list.
+    local crd_name plural singular group resource
+    while read -r crd_name plural singular group; do
+        [[ -n "${crd_name}" ]] || continue
+        for resource in "${COLLECTED_RESOURCES[@]}"; do
+            case "${resource}" in
+                "${plural}"|"${singular}"|"${plural}.${group}"|"${singular}.${group}")
+                    oc get "crd/${crd_name}" -o yaml > "${out_dir}/${crd_name}.yaml" 2>/dev/null || true
+                    break
+                    ;;
+            esac
         done
-    done
+    done < <(oc get crds -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.spec.names.plural}{" "}{.spec.names.singular}{" "}{.spec.group}{"\n"}{end}' 2>/dev/null || true)
 }
 
 # ---- Main ----
@@ -363,6 +382,7 @@ log "Output directory: ${BASE_COLLECTION_PATH}"
 collect_cluster_resources
 collect_oran
 collect_o_cloud_manager
+collect_olm
 collect_acm_mce
 collect_hive
 collect_metal3

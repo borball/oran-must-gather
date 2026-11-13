@@ -7,22 +7,27 @@ Custom OpenShift must-gather image for troubleshooting ORAN O-Cloud Manager depl
 | Category | Resources |
 |---|---|
 | **Cluster** | ClusterVersion, Infrastructure, Nodes, ClusterOperators, Proxy |
-| **ORAN O2IMS** | ProvisioningRequests, ClusterInstances, ClusterTemplates, NodeAllocationRequests, AllocatedNodes, HardwareTemplates, HardwareProfiles |
-| **RHACM/MCE** | MultiClusterHub, MultiClusterEngine, ManagedClusters, ClusterDeployments, AgentClusterInstalls, InfraEnvs, Agents, ClusterImageSets, AgentServiceConfig, Provisioning, ClusterManagementAddOns, ManagedClusterAddOns |
+| **ORAN O2IMS** | ProvisioningRequests, ClusterInstances, ClusterTemplates, NodeAllocationRequests, AllocatedNodes, HardwareTemplates, HardwareProfiles, FirmwareCatalogs (when installed) |
+| **O-Cloud Manager** | Inventories, Locations, OCloudSites, ResourcePools, HardwarePlugins (when installed); collected independently of OLM subscriptions |
+| **RHACM/MCE** | MultiClusterHub, MultiClusterEngine, ManagedClusters, ClusterDeployments, AgentClusterInstalls, InfraEnvs, NMStateConfigs, Agents, ClusterImageSets, AgentServiceConfig, Provisioning, ClusterManagementAddOns, ManagedClusterAddOns, ManifestWorks, KlusterletAddonConfigs, AddOnDeploymentConfigs |
+| **OLM** | Subscriptions, ClusterServiceVersions, InstallPlans, CatalogSources, OperatorGroups |
 | **Hive** | SelectorSyncSets, SyncSets, HiveConfigs |
-| **Metal3/BMO** | BareMetalHosts, PreprovisioningImages, HostFirmwareSettings, HostFirmwareComponents, FirmwareSchemas, BMCEventSubscriptions |
-| **GitOps/ArgoCD** | ArgoCD instances, Applications, ApplicationSets, GitOpsClusters, Placements, PlacementDecisions, ManagedClusterSetBindings, ManagedClusterSets |
-| **Policies** | Policies, ClusterGroupUpgrades (TALM), ConfigurationPolicies |
+| **Metal3/BMO** | BareMetalHosts, HardwareData, PreprovisioningImages, HostFirmwareSettings, HostFirmwareComponents, FirmwareSchemas, BMCEventSubscriptions |
+| **GitOps/ArgoCD** | ArgoCD instances, Applications, ApplicationSets, AppProjects, GitOpsClusters, Placements, PlacementDecisions, ManagedClusterSetBindings, ManagedClusterSets |
+| **Policies** | Policies, ClusterGroupUpgrades (TALM), ConfigurationPolicies, PlacementBindings, PolicySets, OperatorPolicies |
 | **ProvisioningRequests** | Per-PR: ProvisioningRequest, ClusterInstance, ClusterDeployment, AgentClusterInstall, InfraEnv, Agents, BMH, NMStateConfigs, NodeAllocationRequests, ManagedCluster, Policies |
-| **CRDs** | Relevant CRD definitions for all collected resource types |
+| **CRDs** | Installed CRD definitions matched automatically to the types requested by the resource collectors |
 
 For each namespace: pods (with current and previous logs, last 5000 lines, including init containers), configmaps, secrets, services, endpoints, routes, deployments, statefulsets, daemonsets, replicasets, jobs, cronjobs, and events.
+
+Namespaced CR collections span all namespaces, including NMStateConfigs and ManifestWorks, regardless of the ProvisioningRequest filter. Resources are collected from the cluster where the gather runs; this does not connect to managed clusters. Missing optional APIs do not stop collection.
 
 ### Namespaces collected
 
 | Namespace | Content |
 |---|---|
 | `oran-*` | Auto-discovered ORAN namespaces (oran-ocloud, oran-ocloud-clusters-sub, etc.) |
+| O-Cloud Manager namespaces | Auto-discovered from `o-cloud-manager` / `oran-o2ims` subscriptions and Inventory CRs, including custom namespaces |
 | `open-cluster-management` | ACM operator and controllers |
 | `open-cluster-management-hub` | ACM hub controllers |
 | `multicluster-engine` | MCE operator and controllers |
@@ -57,7 +62,7 @@ oc adm must-gather --image=quay.io/bzhai/oran-must-gather:latest \
   -- /usr/bin/gather --provisioning-requests=pr-sno171,pr-sno146
 ```
 
-By default, all ProvisioningRequests are auto-discovered and collected along with their associated cluster resources. Use `--provisioning-requests` to limit collection to specific ProvisioningRequests (comma-separated names).
+By default, all ProvisioningRequests are auto-discovered and collected along with their associated cluster resources. Use `--provisioning-requests` to limit the per-PR directories and associated namespace collection to specific ProvisioningRequests (comma-separated names). Global CR collections still include all requests and namespaces.
 
 ## Output structure
 
@@ -65,7 +70,9 @@ By default, all ProvisioningRequests are auto-discovered and collected along wit
 must-gather/
 ├── cluster-scoped/          # ClusterVersion, Nodes, ClusterOperators
 ├── oran/                    # O2IMS CRs (ProvisioningRequests, ClusterTemplates, etc.)
-├── acm-mce/                 # RHACM/MCE cluster-scoped CRs
+├── o-cloud-manager/         # Inventory, Location, OCloudSite, ResourcePool, HardwarePlugin
+├── acm-mce/                 # RHACM/MCE CRs, NMStateConfigs, ManifestWorks, add-on configuration
+├── olm/                     # Operator installation and upgrade CRs
 ├── hive/                    # Hive CRs
 ├── metal3/                  # Metal3/BMO CRs (all namespaces)
 ├── gitops/                  # ArgoCD, Applications, Placements
@@ -119,3 +126,7 @@ must-gather/
         ├── events.txt
         └── all-resources.txt
 ```
+
+## Verification
+
+Run the collector regression tests without a cluster using `python3 -m unittest discover -s tests -v`. Tests use a mocked `oc` and temporary output directories.
