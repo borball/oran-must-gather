@@ -1,9 +1,12 @@
+import base64
+import http.server
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 
 
@@ -38,6 +41,7 @@ CRDS = {
 }
 
 MOCK_OC = r'''
+import base64
 import json
 import os
 from pathlib import Path
@@ -67,14 +71,26 @@ if output.startswith("jsonpath="):
         for namespace in fixture.get("inventory_namespaces", []):
             print(namespace)
     elif resource == "provisioningrequests":
-        print("pr-unresolved")
+        for name in fixture.get("pr_names", ["pr-unresolved"]):
+            print(name)
+    elif resource == "provisioningrequest":
+        print(fixture.get("pr_clusters", {}).get(args[2], ""))
+    elif resource == "baremetalhosts" and "-n" in args:
+        for line in fixture.get("bmh_lines", []):
+            print(line)
+    elif resource == "secret":
+        creds = fixture.get("bmc_creds", {})
+        key = "username" if "username" in output else "password"
+        print(base64.b64encode(creds.get(key, "").encode()).decode())
+elif output == "json" and resource == "secrets":
+    print(json.dumps(fixture.get("secrets_json", {"items": []})))
 elif output == "yaml":
     print("apiVersion: v1\nkind: List\nitems: []")
 '''
 
 
 class GatherTests(unittest.TestCase):
-    def run_gather(self, **fixture):
+    def run_gather(self, extra_args=(), **fixture):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root = Path(temp.name)
@@ -93,7 +109,7 @@ class GatherTests(unittest.TestCase):
             "MOCK_OC_CALLS": str(calls_file),
         }
         result = subprocess.run(
-            ["bash", str(GATHER), str(output)],
+            ["bash", str(GATHER), *extra_args, str(output)],
             env=env, capture_output=True, text=True, timeout=60,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -173,6 +189,157 @@ class GatherTests(unittest.TestCase):
             "unrelateds.example.com": "unrelated",
         })
         self.assertEqual(list((output / "crds").iterdir()), [])
+
+
+    def test_secrets_are_redacted_by_default(self):
+        secrets = {"items": [{
+            "metadata": {"name": "bmc-secret", "namespace": "cl1", "annotations": {
+                "kubectl.kubernetes.io/last-applied-configuration": "password=hunter2"}},
+            "type": "Opaque",
+            "data": {"username": "cm9vdA==", "password": "aHVudGVyMg=="},
+        }]}
+        output, calls, _ = self.run_gather(
+            pr_names=["pr-ok"], pr_clusters={"pr-ok": "cl1"}, secrets_json=secrets)
+        text = (output / "namespaces/cl1/secrets-redacted.json").read_text()
+        self.assertIn("bmc-secret", text)
+        self.assertIn("REDACTED", text)
+        for leaked in ("aHVudGVyMg==", "cm9vdA==", "hunter2"):
+            self.assertNotIn(leaked, text)
+        self.assertFalse((output / "namespaces/cl1/secrets.yaml").exists())
+        self.assertNotIn(["get", "secrets", "-n", "cl1", "-o", "yaml"], calls)
+
+        output, calls, _ = self.run_gather(extra_args=["--include-secrets"],
+            pr_names=["pr-ok"], pr_clusters={"pr-ok": "cl1"})
+        self.assertIn(["get", "secrets", "-n", "cl1", "-o", "yaml"], calls)
+
+    def test_invalid_names_are_ignored(self):
+        output, calls, log = self.run_gather(
+            extra_args=["--provisioning-requests=../evil,pr-ok"],
+            pr_clusters={"pr-ok": "cl1", "../evil": "../../escape"})
+        self.assertIn("invalid ProvisioningRequest name: ../evil", log)
+        self.assertTrue((output / "provisioning-requests/pr-ok/cluster-name.txt").is_file())
+        self.assertFalse((output.parent / "evil").exists())
+        output, _, log = self.run_gather(
+            pr_names=["pr-bad"], pr_clusters={"pr-bad": "../../escape"})
+        self.assertIn("invalid cluster name", log)
+        self.assertFalse((output / "provisioning-requests/pr-bad/cluster-name.txt").exists())
+
+    def test_redfish_discovery_session_auth_and_failure_isolation(self):
+        server, state = start_fake_bmc()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        port = server.server_address[1]
+        bmh = [
+            # Wrong system path in the address: must fall back to discovery.
+            f"bmh1\tredfish+http://127.0.0.1:{port}/redfish/v1/Systems/wrong\tbmc-secret\ttrue",
+            "bmh2\tipmi://10.0.0.1\tbmc-secret\tfalse",
+            # Unreachable BMC must not block the next host.
+            "bmh3\tredfish+http://127.0.0.1:1/redfish/v1/Systems/1\tbmc-secret\ttrue",
+            f"bmh4\tredfish+http://127.0.0.1:{port}/redfish/v1/Systems/1\tbmc-secret\ttrue",
+        ]
+        output, _, log = self.run_gather(
+            extra_args=["--redfish"], pr_names=["pr-ok"], pr_clusters={"pr-ok": "cl1"},
+            bmh_lines=bmh, bmc_creds={"username": "root", "password": 'p"w\\d'})
+        self.assertIn("finished successfully", log)
+        base = output / "provisioning-requests/pr-ok/redfish"
+        for host in ("bmh1", "bmh4"):
+            self.assertEqual(json.loads((base / host / "system.json").read_text())["Manufacturer"], "HPE")
+            self.assertTrue((base / host / "virtualmedia-system/1.json").is_file())
+            self.assertTrue((base / host / "chassis/1-network-adapters/1.json").is_file())
+            self.assertTrue((base / host / "system-logservices/1-entries.json").is_file())
+            self.assertTrue((base / host / "bios-settings.json").is_file())
+        self.assertFalse((base / "bmh2" / "system.json").exists())
+        self.assertIn("HTTP 000", (base / "bmh3" / "redfish-errors.log").read_text())
+        self.assertEqual(state["deleted"], ["/redfish/v1/SessionService/Sessions/9"] * 2)
+        for path in output.rglob("*"):
+            if path.is_file():
+                self.assertNotIn('p"w\\d', path.read_text(errors="ignore"), path)
+                self.assertNotIn("tok123", path.read_text(errors="ignore"), path)
+
+    def test_redfish_is_off_by_default(self):
+        server, state = start_fake_bmc()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        port = server.server_address[1]
+        output, _, _ = self.run_gather(
+            pr_names=["pr-ok"], pr_clusters={"pr-ok": "cl1"},
+            bmh_lines=[f"bmh1\tredfish+http://127.0.0.1:{port}/redfish/v1/Systems/1\tbmc-secret\ttrue"],
+            bmc_creds={"username": "root", "password": "x"})
+        self.assertEqual(state["requests"], 0)
+        self.assertFalse((output / "provisioning-requests/pr-ok/redfish").exists())
+
+
+def start_fake_bmc():
+    """An HPE-style BMC: Basic auth rejected, session tokens accepted, links with trailing slashes."""
+    def coll(path, ids):
+        return {"Members": [{"@odata.id": f"{path}/{i}"} for i in ids]}
+    data = {
+        "/redfish/v1/": {"Systems": {"@odata.id": "/redfish/v1/Systems/"},
+                         "Managers": {"@odata.id": "/redfish/v1/Managers/"},
+                         "Chassis": {"@odata.id": "/redfish/v1/Chassis/"}},
+        "/redfish/v1/Systems/": coll("/redfish/v1/Systems", ["1"]),
+        "/redfish/v1/Systems/1": {
+            "Manufacturer": "HPE", "Bios": {"@odata.id": "/redfish/v1/Systems/1/Bios/"},
+            "VirtualMedia": {"@odata.id": "/redfish/v1/Systems/1/VirtualMedia"},
+            "LogServices": {"@odata.id": "/redfish/v1/Systems/1/LogServices"},
+            "Links": {"ManagedBy": [{"@odata.id": "/redfish/v1/Managers/1"}]}},
+        "/redfish/v1/Systems/1/Bios/": {"@Redfish.Settings": {
+            "SettingsObject": {"@odata.id": "/redfish/v1/Systems/1/Bios/Settings/"}}},
+        "/redfish/v1/Systems/1/Bios/Settings/": {"Attributes": {}},
+        "/redfish/v1/Systems/1/VirtualMedia": coll("/redfish/v1/Systems/1/VirtualMedia", ["2"]),
+        "/redfish/v1/Systems/1/VirtualMedia/2": {"Inserted": False},
+        "/redfish/v1/Systems/1/LogServices": coll("/redfish/v1/Systems/1/LogServices", ["IML"]),
+        "/redfish/v1/Systems/1/LogServices/IML": {
+            "Entries": {"@odata.id": "/redfish/v1/Systems/1/LogServices/IML/Entries"}},
+        "/redfish/v1/Systems/1/LogServices/IML/Entries": {"Members": [{"Message": "m"}]},
+        "/redfish/v1/Managers/": coll("/redfish/v1/Managers", ["1"]),
+        "/redfish/v1/Managers/1": {},
+        "/redfish/v1/Chassis/": coll("/redfish/v1/Chassis", ["1"]),
+        "/redfish/v1/Chassis/1": {"@odata.id": "/redfish/v1/Chassis/1",
+                                  "NetworkAdapters": {"@odata.id": "/redfish/v1/Chassis/1/NetworkAdapters"}},
+        "/redfish/v1/Chassis/1/NetworkAdapters": coll("/redfish/v1/Chassis/1/NetworkAdapters", ["A"]),
+        "/redfish/v1/Chassis/1/NetworkAdapters/A": {"Model": "E810"},
+    }
+    state = {"deleted": [], "requests": 0}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            state["requests"] += 1
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+            if body == {"UserName": "root", "Password": 'p"w\\d'}:
+                self.send_response(201)
+                self.send_header("X-Auth-Token", "tok123")
+                self.send_header("Location", f"http://127.0.0.1:{self.server.server_address[1]}"
+                                             "/redfish/v1/SessionService/Sessions/9")
+            else:
+                self.send_response(401)
+            self.end_headers()
+
+        def do_DELETE(self):
+            state["deleted"].append(self.path)
+            self.send_response(200)
+            self.end_headers()
+
+        def do_GET(self):
+            state["requests"] += 1
+            path = self.path.split("?")[0]
+            if self.headers.get("X-Auth-Token") != "tok123":
+                self.send_response(401)
+                self.end_headers()
+            elif path in data:
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps(data[path]).encode())
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, state
 
 
 if __name__ == "__main__":

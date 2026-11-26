@@ -2,19 +2,49 @@
 
 # ORAN O-Cloud Must-Gather
 # Collects diagnostic data for ORAN O2IMS, ACM/MCE, and ProvisioningRequest-based clusters
+#
+# Usage: gather [--provisioning-requests=a,b] [--redfish] [--include-secrets] [output-dir]
 
 set -o errexit
 set -o nounset
 set -o pipefail
 
 PROVISIONING_REQUESTS="${PROVISIONING_REQUESTS:-}"
+REDFISH="${REDFISH:-false}"
+INCLUDE_SECRETS="${INCLUDE_SECRETS:-false}"
+MAX_JOBS="${MAX_JOBS:-8}"
 BASE_COLLECTION_PATH=""
-COLLECTED_RESOURCES=()
+# Resource types requested by the collectors; used by collect_crds to pick matching CRDs.
+# A file (not an array) so collectors running in run_step subshells can record into it.
+COLLECTED_FILE="$(mktemp)"
+trap 'rm -f "${COLLECTED_FILE}"' EXIT
+
+log() {
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"
+}
+
+warn() {
+    log "WARN: $*"
+}
+
+# Best-effort execution: a failure in one collection step is reported but never
+# aborts the run. The subshell also contains unexpected errors (unset variables, etc.).
+run_step() {
+    ( "$@" ) || warn "step '$1' ended with an error, continuing"
+    return 0
+}
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --provisioning-requests=*) PROVISIONING_REQUESTS="${1#*=}"; shift ;;
-        --provisioning-requests) PROVISIONING_REQUESTS="${2:-}"; shift 2 ;;
+        --provisioning-requests)
+            if [[ $# -lt 2 ]]; then
+                echo "--provisioning-requests requires a value" >&2
+                exit 1
+            fi
+            PROVISIONING_REQUESTS="$2"; shift 2 ;;
+        --redfish) REDFISH=true; shift ;;
+        --include-secrets) INCLUDE_SECRETS=true; shift ;;
         -*) shift ;;
         *) BASE_COLLECTION_PATH="$1"; shift ;;
     esac
@@ -23,24 +53,82 @@ done
 BASE_COLLECTION_PATH="${BASE_COLLECTION_PATH:-/must-gather}"
 mkdir -p "${BASE_COLLECTION_PATH}"
 
-log() {
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"
+HAVE_JQ=false
+command -v jq &>/dev/null && HAVE_JQ=true
+
+if [[ "${REDFISH}" == "true" && "${HAVE_JQ}" != "true" ]]; then
+    warn "--redfish requires jq, which is not available in this image; Redfish collection disabled"
+    REDFISH=false
+fi
+
+# ---- Helpers ----
+
+# Kubernetes namespace/cluster names are DNS-1123 subdomains; reject anything
+# else so user input can never escape the output directory.
+valid_name() {
+    [[ "$1" =~ ^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$ && "$1" != *..* ]]
+}
+
+# save <out_file> <command...>
+# Runs the command with stdout to out_file. Failures are silent when the
+# resource type simply doesn't exist, but RBAC problems are surfaced.
+save() {
+    local out="$1"
+    shift
+    local err
+    if ! err=$("$@" 2>&1 >"${out}"); then
+        if [[ "${err}" == *Forbidden* ]]; then
+            warn "access denied: $* (${err##*: })"
+        fi
+        rm -f "${out}"
+    fi
+    return 0
 }
 
 collect_resource() {
     local resource="$1"
     local out_file="$2"
     local flags="${3--A}"
-    COLLECTED_RESOURCES+=("${resource}")
-    oc get "${resource}" ${flags} -o yaml > "${out_file}" 2>/dev/null || true
+    echo "${resource}" >> "${COLLECTED_FILE}"
+    # shellcheck disable=SC2086  # flags is intentionally word-split
+    save "${out_file}" oc get "${resource}" ${flags} -o yaml
 }
 
 collect_resource_wide() {
     local resource="$1"
     local out_file="$2"
     local flags="${3--A}"
-    COLLECTED_RESOURCES+=("${resource}")
-    oc get "${resource}" ${flags} -o wide > "${out_file}" 2>/dev/null || true
+    echo "${resource}" >> "${COLLECTED_FILE}"
+    # shellcheck disable=SC2086
+    save "${out_file}" oc get "${resource}" ${flags} -o wide
+}
+
+# Limit concurrent background jobs.
+throttle() {
+    while (( $(jobs -rp | wc -l) >= MAX_JOBS )); do
+        wait -n || true
+    done
+}
+
+# Secrets are redacted by default: values replaced with REDACTED, so structure,
+# names, types and keys remain visible for troubleshooting.
+collect_secrets() {
+    local ns="$1"
+    local out_dir="$2"
+
+    if [[ "${INCLUDE_SECRETS}" == "true" ]]; then
+        save "${out_dir}/secrets.yaml" oc get secrets -n "${ns}" -o yaml
+    elif [[ "${HAVE_JQ}" == "true" ]]; then
+        oc get secrets -n "${ns}" -o json 2>/dev/null | jq '
+            .items |= map(
+                del(.metadata.annotations["kubectl.kubernetes.io/last-applied-configuration"])
+                | if .data then .data |= with_entries(.value = "REDACTED") else . end
+                | if .stringData then .stringData |= with_entries(.value = "REDACTED") else . end
+            )' > "${out_dir}/secrets-redacted.json" 2>/dev/null || rm -f "${out_dir}/secrets-redacted.json"
+    else
+        save "${out_dir}/secrets.txt" oc get secrets -n "${ns}" \
+            -o custom-columns=NAME:.metadata.name,TYPE:.type,KEYS:.data
+    fi
 }
 
 collect_ns_resources() {
@@ -55,22 +143,36 @@ collect_ns_resources() {
     log "Collecting resources from namespace: ${ns}"
     mkdir -p "${out_dir}/pod-logs"
 
-    oc get pods -n "${ns}" -o yaml > "${out_dir}/pods.yaml" 2>/dev/null || true
+    save "${out_dir}/pods.yaml" oc get pods -n "${ns}" -o yaml
 
-    for pod in $(oc get pods -n "${ns}" -o jsonpath='{.items[*].metadata.name}' 2>/dev/null); do
-        for container in $(oc get pod "${pod}" -n "${ns}" -o jsonpath='{.spec.initContainers[*].name} {.spec.containers[*].name}' 2>/dev/null); do
-            oc logs "${pod}" -n "${ns}" -c "${container}" --tail=5000 > "${out_dir}/pod-logs/${pod}_${container}.log" 2>/dev/null || true
-            oc logs "${pod}" -n "${ns}" -c "${container}" --tail=5000 --previous 2>/dev/null > "${out_dir}/pod-logs/${pod}_${container}_previous.log" || true
-            [[ -s "${out_dir}/pod-logs/${pod}_${container}_previous.log" ]] || rm -f "${out_dir}/pod-logs/${pod}_${container}_previous.log"
+    # One API call lists every pod with its init + regular containers.
+    local pod_list pod containers container
+    pod_list=$(oc get pods -n "${ns}" -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.initContainers[*].name}{" "}{.spec.containers[*].name}{"\n"}{end}' 2>/dev/null || true)
+
+    while IFS=$'\t' read -r pod containers; do
+        [[ -n "${pod}" ]] || continue
+        for container in ${containers}; do
+            throttle
+            (
+                local base="${out_dir}/pod-logs/${pod}_${container}"
+                oc logs "${pod}" -n "${ns}" -c "${container}" --tail=5000 > "${base}.log" 2>/dev/null || true
+                oc logs "${pod}" -n "${ns}" -c "${container}" --tail=5000 --previous > "${base}_previous.log" 2>/dev/null || true
+                [[ -s "${base}_previous.log" ]] || rm -f "${base}_previous.log"
+            ) &
         done
+    done <<< "${pod_list}"
+
+    local resource
+    for resource in configmaps services endpoints deployments statefulsets daemonsets replicasets jobs cronjobs routes; do
+        save "${out_dir}/${resource}.yaml" oc get "${resource}" -n "${ns}" -o yaml
     done
 
-    for resource in configmaps secrets services endpoints deployments statefulsets daemonsets replicasets jobs cronjobs routes; do
-        oc get "${resource}" -n "${ns}" -o yaml > "${out_dir}/${resource}.yaml" 2>/dev/null || true
-    done
+    collect_secrets "${ns}" "${out_dir}"
 
-    oc get events -n "${ns}" --sort-by='.lastTimestamp' > "${out_dir}/events.txt" 2>/dev/null || true
-    oc get all -n "${ns}" -o wide > "${out_dir}/all-resources.txt" 2>/dev/null || true
+    save "${out_dir}/events.txt" oc get events -n "${ns}" --sort-by='.lastTimestamp'
+    save "${out_dir}/all-resources.txt" oc get all -n "${ns}" -o wide
+
+    wait
 }
 
 collect_cluster_resources() {
@@ -79,13 +181,13 @@ collect_cluster_resources() {
 
     log "Collecting cluster-scoped resources"
 
-    oc get clusterversion -o yaml > "${out_dir}/clusterversion.yaml" 2>/dev/null || true
-    oc get infrastructure cluster -o yaml > "${out_dir}/infrastructure.yaml" 2>/dev/null || true
-    oc get nodes -o yaml > "${out_dir}/nodes.yaml" 2>/dev/null || true
-    oc get nodes -o wide > "${out_dir}/nodes.txt" 2>/dev/null || true
-    oc get clusteroperators -o yaml > "${out_dir}/clusteroperators.yaml" 2>/dev/null || true
-    oc get clusteroperators > "${out_dir}/clusteroperators.txt" 2>/dev/null || true
-    oc get proxy cluster -o yaml > "${out_dir}/proxy.yaml" 2>/dev/null || true
+    save "${out_dir}/clusterversion.yaml" oc get clusterversion -o yaml
+    save "${out_dir}/infrastructure.yaml" oc get infrastructure cluster -o yaml
+    save "${out_dir}/nodes.yaml" oc get nodes -o yaml
+    save "${out_dir}/nodes.txt" oc get nodes -o wide
+    save "${out_dir}/clusteroperators.yaml" oc get clusteroperators -o yaml
+    save "${out_dir}/clusteroperators.txt" oc get clusteroperators
+    save "${out_dir}/proxy.yaml" oc get proxy cluster -o yaml
 }
 
 collect_oran() {
@@ -199,7 +301,7 @@ collect_metal3() {
     collect_ns_resources "openshift-machine-api"
 
     # Collect BMH pool namespaces, skip spoke cluster namespaces
-    # (spoke cluster BMHs are collected by collect_provisioning_requests)
+    # (PR cluster BMHs are collected by collect_provisioning_requests)
     local bmh_namespaces
     bmh_namespaces=$(oc get baremetalhosts -A -o jsonpath='{range .items[*]}{.metadata.namespace}{"\n"}{end}' 2>/dev/null | sort -u || echo "")
     local managed_clusters
@@ -208,7 +310,7 @@ collect_metal3() {
         [[ "${ns}" == "openshift-machine-api" ]] && continue
         [[ "${managed_clusters}" == *" ${ns} "* ]] && continue
         collect_ns_resources "${ns}"
-        oc get baremetalhosts -n "${ns}" -o yaml > "${BASE_COLLECTION_PATH}/namespaces/${ns}/baremetalhosts.yaml" 2>/dev/null || true
+        save "${BASE_COLLECTION_PATH}/namespaces/${ns}/baremetalhosts.yaml" oc get baremetalhosts -n "${ns}" -o yaml
     done
 }
 
@@ -239,9 +341,9 @@ collect_policies() {
     log "Collecting policy resources"
 
     collect_resource policies.policy.open-cluster-management.io "${out_dir}/policies.yaml"
-    oc get policies.policy.open-cluster-management.io -A > "${out_dir}/policies.txt" 2>/dev/null || true
+    save "${out_dir}/policies.txt" oc get policies.policy.open-cluster-management.io -A
     collect_resource clustergroupupgrades "${out_dir}/clustergroupupgrades.yaml"
-    oc get clustergroupupgrades -A > "${out_dir}/clustergroupupgrades.txt" 2>/dev/null || true
+    save "${out_dir}/clustergroupupgrades.txt" oc get clustergroupupgrades -A
     collect_resource configurationpolicies "${out_dir}/configurationpolicies.yaml"
     collect_resource placementbindings.policy.open-cluster-management.io "${out_dir}/placementbindings.yaml"
     collect_resource policysets.policy.open-cluster-management.io "${out_dir}/policysets.yaml"
@@ -271,12 +373,17 @@ collect_provisioning_requests() {
         log "Auto-discovered ProvisioningRequests: ${pr_names}"
     fi
 
+    local pr_name
     for pr_name in ${pr_names}; do
+        if ! valid_name "${pr_name}"; then
+            warn "ignoring invalid ProvisioningRequest name: ${pr_name}"
+            continue
+        fi
         log "Collecting ProvisioningRequest: ${pr_name}"
         local pr_dir="${out_dir}/${pr_name}"
         mkdir -p "${pr_dir}"
 
-        oc get provisioningrequest "${pr_name}" -o yaml > "${pr_dir}/provisioningrequest.yaml" 2>/dev/null || true
+        save "${pr_dir}/provisioningrequest.yaml" oc get provisioningrequest "${pr_name}" -o yaml
 
         local cluster_name
         cluster_name=$(oc get provisioningrequest "${pr_name}" -o jsonpath='{.spec.templateParameters.nodeClusterName}' 2>/dev/null || echo "")
@@ -286,21 +393,30 @@ collect_provisioning_requests() {
             continue
         fi
 
+        if ! valid_name "${cluster_name}"; then
+            warn "  PR ${pr_name} resolved to an invalid cluster name, skipping cluster resources"
+            continue
+        fi
+
         log "  PR ${pr_name} -> cluster ${cluster_name}"
         echo "${cluster_name}" > "${pr_dir}/cluster-name.txt"
 
         collect_ns_resources "${cluster_name}"
 
-        oc get clusterinstance -n "${cluster_name}" -o yaml > "${pr_dir}/clusterinstance.yaml" 2>/dev/null || true
-        oc get clusterdeployment -n "${cluster_name}" -o yaml > "${pr_dir}/clusterdeployment.yaml" 2>/dev/null || true
-        oc get agentclusterinstall -n "${cluster_name}" -o yaml > "${pr_dir}/agentclusterinstall.yaml" 2>/dev/null || true
-        oc get infraenv -n "${cluster_name}" -o yaml > "${pr_dir}/infraenv.yaml" 2>/dev/null || true
-        oc get agents -n "${cluster_name}" -o yaml > "${pr_dir}/agents.yaml" 2>/dev/null || true
-        oc get baremetalhosts -n "${cluster_name}" -o yaml > "${pr_dir}/baremetalhosts.yaml" 2>/dev/null || true
-        oc get nmstateconfigs -n "${cluster_name}" -o yaml > "${pr_dir}/nmstateconfigs.yaml" 2>/dev/null || true
-        oc get managedcluster "${cluster_name}" -o yaml > "${pr_dir}/managedcluster.yaml" 2>/dev/null || true
-        oc get policies.policy.open-cluster-management.io -n "${cluster_name}" -o yaml > "${pr_dir}/policies.yaml" 2>/dev/null || true
-        oc get nodeallocationrequests -n "${cluster_name}" -o yaml > "${pr_dir}/nodeallocationrequests.yaml" 2>/dev/null || true
+        save "${pr_dir}/clusterinstance.yaml" oc get clusterinstance -n "${cluster_name}" -o yaml
+        save "${pr_dir}/clusterdeployment.yaml" oc get clusterdeployment -n "${cluster_name}" -o yaml
+        save "${pr_dir}/agentclusterinstall.yaml" oc get agentclusterinstall -n "${cluster_name}" -o yaml
+        save "${pr_dir}/infraenv.yaml" oc get infraenv -n "${cluster_name}" -o yaml
+        save "${pr_dir}/agents.yaml" oc get agents -n "${cluster_name}" -o yaml
+        save "${pr_dir}/baremetalhosts.yaml" oc get baremetalhosts -n "${cluster_name}" -o yaml
+        save "${pr_dir}/nmstateconfigs.yaml" oc get nmstateconfigs -n "${cluster_name}" -o yaml
+        save "${pr_dir}/managedcluster.yaml" oc get managedcluster "${cluster_name}" -o yaml
+        save "${pr_dir}/policies.yaml" oc get policies.policy.open-cluster-management.io -n "${cluster_name}" -o yaml
+        save "${pr_dir}/nodeallocationrequests.yaml" oc get nodeallocationrequests -n "${cluster_name}" -o yaml
+
+        if [[ "${REDFISH}" == "true" ]]; then
+            run_step collect_redfish "${cluster_name}" "${pr_dir}"
+        fi
     done
 }
 
@@ -360,13 +476,15 @@ collect_crds() {
 
     # Match the types requested by the collectors against installed CRDs. This
     # handles singular names and API-qualified names without a second type list.
+    local collected=()
+    mapfile -t collected < <(sort -u "${COLLECTED_FILE}")
     local crd_name plural singular group resource
     while read -r crd_name plural singular group; do
         [[ -n "${crd_name}" ]] || continue
-        for resource in "${COLLECTED_RESOURCES[@]}"; do
+        for resource in ${collected[@]+"${collected[@]}"}; do
             case "${resource}" in
                 "${plural}"|"${singular}"|"${plural}.${group}"|"${singular}.${group}")
-                    oc get "crd/${crd_name}" -o yaml > "${out_dir}/${crd_name}.yaml" 2>/dev/null || true
+                    save "${out_dir}/${crd_name}.yaml" oc get "crd/${crd_name}" -o yaml
                     break
                     ;;
             esac
@@ -374,28 +492,351 @@ collect_crds() {
     done < <(oc get crds -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.spec.names.plural}{" "}{.spec.names.singular}{" "}{.spec.group}{"\n"}{end}' 2>/dev/null || true)
 }
 
+# ---- Redfish ----
+# Read-only (GET) queries against each BMH's BMC. Everything fails soft:
+# an unreachable BMC just yields an entry in redfish-errors.log.
+#
+# Vendor neutrality: no vendor-specific paths are hard-coded. Resources are
+# found by following @odata.id links from the service root, system, manager and
+# chassis (Dell iDRAC, HPE iLO, ZT/Supermicro, sushy-tools, KubeVirt-Redfish all
+# lay these out differently). Constructed paths are only a last-resort fallback.
+#
+# Callers set (bash dynamic scoping): RF_BASE RF_AUTH RF_INSECURE RF_DIR
+# RF_USER RF_PASS RF_SESSION_URL RF_SESSION_TRIED RF_LAST_CODE
+
+rf_curl() {
+    local path="$1" out="$2" code
+    local -a opts=(-sS --globoff -L --connect-timeout 5 --max-time 60 --max-filesize 20000000
+                   -H 'Accept: application/json' -o "${out}" -w '%{http_code}')
+    if [[ "${RF_INSECURE}" == "true" ]]; then
+        opts+=(-k)
+    fi
+    # Credentials/token go via a curl config on stdin so they never appear in argv.
+    code=$(curl "${opts[@]}" -K - "${RF_BASE}${path}" <<< "${RF_AUTH}" 2>>"${RF_DIR}/redfish-errors.log") || code="000"
+    RF_LAST_CODE="${code}"
+    if [[ "${code}" == "200" ]]; then
+        return 0
+    fi
+    echo "GET ${path} -> HTTP ${code}" >> "${RF_DIR}/redfish-errors.log"
+    rm -f "${out}"
+    return 1
+}
+
+# Some BMCs disable HTTP Basic auth and only accept session tokens.
+# Creates a session (credentials sent on stdin as JSON) and switches RF_AUTH to the token.
+rf_session_login() {
+    local hdr token loc
+    local -a opts=(-sS --globoff --connect-timeout 5 --max-time 30 -D - -o /dev/null
+                   -X POST -H 'Content-Type: application/json' -d @-)
+    if [[ "${RF_INSECURE}" == "true" ]]; then
+        opts+=(-k)
+    fi
+    hdr=$(jq -n --arg u "${RF_USER}" --arg p "${RF_PASS}" '{UserName:$u,Password:$p}' |
+          curl "${opts[@]}" "${RF_BASE}/redfish/v1/SessionService/Sessions" 2>>"${RF_DIR}/redfish-errors.log") || return 1
+    token=$(grep -i '^X-Auth-Token:' <<< "${hdr}" | awk '{print $2}' | tr -d '\r' | head -n1 || true)
+    loc=$(grep -i '^Location:' <<< "${hdr}" | awk '{print $2}' | tr -d '\r' | head -n1 | sed -E 's#^https?://[^/]+##' || true)
+    if [[ -z "${token}" ]]; then
+        echo "POST /redfish/v1/SessionService/Sessions -> no X-Auth-Token returned" >> "${RF_DIR}/redfish-errors.log"
+        return 1
+    fi
+    RF_AUTH="header = \"X-Auth-Token: ${token}\""
+    RF_SESSION_URL="${loc}"
+    echo "authenticating with a Redfish session (Basic auth was rejected)" >> "${RF_DIR}/redfish-errors.log"
+    return 0
+}
+
+rf_session_logout() {
+    [[ -n "${RF_SESSION_URL:-}" ]] || return 0
+    local -a opts=(-sS --globoff --connect-timeout 5 --max-time 15 -o /dev/null -X DELETE)
+    if [[ "${RF_INSECURE}" == "true" ]]; then
+        opts+=(-k)
+    fi
+    curl "${opts[@]}" -K - "${RF_BASE}${RF_SESSION_URL}" <<< "${RF_AUTH}" &>/dev/null || true
+}
+
+# rf_get <name> <path>  -> saves ${RF_DIR}/<name>.json
+# On 401/403 it falls back (once) to session authentication and retries.
+rf_get() {
+    local out="${RF_DIR}/$1.json"
+    mkdir -p "$(dirname "${out}")"
+    rf_curl "$2" "${out}" && return 0
+    if [[ "${RF_LAST_CODE}" == "401" || "${RF_LAST_CODE}" == "403" ]] && [[ "${RF_SESSION_TRIED}" != "true" ]]; then
+        RF_SESSION_TRIED=true
+        if rf_session_login; then
+            rf_curl "$2" "${out}" && return 0
+        fi
+    fi
+    return 1
+}
+
+# rf_link <file> <jq-expr>  -> prints value or nothing
+rf_link() {
+    jq -r "${2} // empty" "$1" 2>/dev/null || true
+}
+
+# rf_collection <name> <path> <max-members>
+# Saves <name>/index.json plus <name>/<n>.json for each member.
+rf_collection() {
+    local name="$1" path="$2" max="$3" member i=0
+    rf_get "${name}/index" "${path}" || return 1
+    while IFS= read -r member; do
+        [[ -n "${member}" ]] || continue
+        i=$((i + 1))
+        rf_get "${name}/${i}" "${member}" || true
+    done < <(jq -r '.Members[]?."@odata.id"' "${RF_DIR}/${name}/index.json" 2>/dev/null | head -n "${max}")
+}
+
+# rf_opt_get <name> <file> <jq-expr>: fetch the resource the link points to, if any
+rf_opt_get() {
+    local link
+    link=$(rf_link "$2" "$3")
+    [[ -z "${link}" ]] || rf_get "$1" "${link}" || true
+}
+
+# rf_opt_collection <name> <file> <jq-expr> <max>
+rf_opt_collection() {
+    local link
+    link=$(rf_link "$2" "$3")
+    [[ -z "${link}" ]] || rf_collection "$1" "${link}" "$4" || true
+}
+
+# rf_entries <name> <path>: fetch up to RF_LOG_ENTRIES (default 200) of the most recent
+# log entries. BMCs differ: some return a full page with $top, some cap pages at 50 and
+# set Members@odata.nextLink (Dell), and some list oldest-first (HPE), where a plain
+# $top would return the *oldest* entries. Handles all three; best effort.
+rf_entries() {
+    local name="$1" path="$2" cap="${RF_LOG_ENTRIES:-200}"
+    local f="${RF_DIR}/${name}.json" got total first last next pages=0
+
+    rf_get "${name}" "${path}"'?$top='"${cap}" || rf_get "${name}" "${path}" || return 0
+
+    got=$(jq -r '.Members | length' "${f}" 2>/dev/null || echo 0)
+    total=$(jq -r '."Members@odata.count" // empty' "${f}" 2>/dev/null || true)
+    [[ "${total}" =~ ^[0-9]+$ ]] || total="${got}"
+    first=$(jq -r '.Members[0].Created // empty' "${f}" 2>/dev/null || true)
+    last=$(jq -r '.Members[-1].Created // empty' "${f}" 2>/dev/null || true)
+
+    # Oldest-first and more entries exist than we got: ask for the tail instead.
+    if (( total > got )) && [[ -n "${first}" && -n "${last}" && "${first}" < "${last}" ]]; then
+        if rf_get "${name}.tail" "${path}?\$skip=$(( total > cap ? total - cap : 0 ))&\$top=${cap}"; then
+            mv "${RF_DIR}/${name}.tail.json" "${f}"
+        fi
+        return 0
+    fi
+
+    # Otherwise (newest-first, or unordered): follow nextLink pages until we have enough.
+    next=$(jq -r '."Members@odata.nextLink" // empty' "${f}" 2>/dev/null | sed -E 's#^https?://[^/]+##' || true)
+    while [[ -n "${next}" ]] && (( got < cap && pages < 10 )); do
+        rf_get "${name}.page" "${next}" || break
+        jq -s '.[0].Members += .[1].Members
+               | .[0]."Members@odata.nextLink" = .[1]."Members@odata.nextLink"
+               | .[0]' "${f}" "${RF_DIR}/${name}.page.json" > "${f}.merged" 2>/dev/null || break
+        mv "${f}.merged" "${f}"
+        next=$(jq -r '."Members@odata.nextLink" // empty' "${f}" | sed -E 's#^https?://[^/]+##' || true)
+        got=$(jq -r '.Members | length' "${f}" 2>/dev/null || echo "${got}")
+        pages=$(( pages + 1 ))
+    done
+    rm -f "${RF_DIR}/${name}.page.json" "${f}.merged"
+    jq --argjson cap "${cap}" '.Members |= .[:$cap]' "${f}" > "${f}.cap" 2>/dev/null && mv "${f}.cap" "${f}" || rm -f "${f}.cap"
+}
+
+# rf_logservices <prefix> <path>: log services plus their most recent entries.
+rf_logservices() {
+    local prefix="$1" path="$2" dir f base entries
+    rf_collection "${prefix}-logservices" "${path}" 10 || return 0
+    dir="${RF_DIR}/${prefix}-logservices"
+    for f in "${dir}"/*.json; do
+        [[ -f "${f}" ]] || continue
+        base=$(basename "${f}" .json)
+        [[ "${base}" =~ ^[0-9]+$ ]] || continue
+        entries=$(rf_link "${f}" '.Entries."@odata.id"')
+        [[ -z "${entries}" ]] || rf_entries "${prefix}-logservices/${base}-entries" "${entries}"
+    done
+}
+
+# Gathers everything for one BMC. Split from collect_redfish_host so the session
+# (if one was created) is always closed afterwards.
+rf_collect_data() {
+    local sys_path="$1" link f n
+
+    rf_get service-root /redfish/v1/ || {
+        warn "BMC not reachable via Redfish (see ${RF_DIR}/redfish-errors.log)"
+        return 0
+    }
+    local root="${RF_DIR}/service-root.json"
+
+    # ---- ComputerSystem: BMH-provided path first, then discover via the root link ----
+    if [[ -n "${sys_path}" ]] && ! rf_get system "${sys_path}"; then
+        sys_path=""
+    fi
+    if [[ -z "${sys_path}" ]]; then
+        link=$(rf_link "${root}" '.Systems."@odata.id" // .systems."@odata.id"')
+        rf_get systems-index "${link:-/redfish/v1/Systems}" || true
+        sys_path=$(jq -r '.Members[0]."@odata.id" // empty' "${RF_DIR}/systems-index.json" 2>/dev/null || true)
+        [[ -z "${sys_path}" ]] || rf_get system "${sys_path}" || true
+    fi
+
+    local sysf="${RF_DIR}/system.json" manufacturer=""
+    if [[ -f "${sysf}" ]]; then
+        manufacturer=$(rf_link "${sysf}" '.Manufacturer')
+        rf_opt_get bios "${sysf}" '.Bios."@odata.id"'
+        # Pending BIOS settings (what will apply at next boot)
+        [[ ! -f "${RF_DIR}/bios.json" ]] ||
+            rf_opt_get bios-settings "${RF_DIR}/bios.json" '.["@Redfish.Settings"].SettingsObject."@odata.id"'
+        rf_opt_get secure-boot "${sysf}" '.SecureBoot."@odata.id"'
+        rf_opt_collection ethernet-interfaces "${sysf}" '.EthernetInterfaces."@odata.id"' 20
+        rf_opt_collection storage "${sysf}" '.Storage."@odata.id"' 20
+        link=$(rf_link "${sysf}" '.LogServices."@odata.id"')
+        [[ -z "${link}" ]] || rf_logservices system "${link}"
+    fi
+
+    # ---- Manager (BMC): via the system's ManagedBy link, else the root link ----
+    local mgr_path=""
+    [[ ! -f "${sysf}" ]] || mgr_path=$(rf_link "${sysf}" '.Links.ManagedBy[0]."@odata.id"')
+    if [[ -z "${mgr_path}" ]]; then
+        link=$(rf_link "${root}" '.Managers."@odata.id" // .managers."@odata.id"')
+        rf_get managers-index "${link:-/redfish/v1/Managers}" || true
+        mgr_path=$(jq -r '.Members[0]."@odata.id" // empty' "${RF_DIR}/managers-index.json" 2>/dev/null || true)
+    fi
+    local mgrf="${RF_DIR}/manager.json"
+    [[ -z "${mgr_path}" ]] || rf_get manager "${mgr_path}" || true
+    if [[ -f "${mgrf}" ]]; then
+        link=$(rf_link "${mgrf}" '.LogServices."@odata.id"')
+        [[ -z "${link}" ]] || rf_logservices manager "${link}"
+    fi
+
+    # ---- VirtualMedia: lives under the Manager on most BMCs but under the System on
+    # others (and the Manager location is deprecated in newer Redfish schemas).
+    # Follow whichever links exist; construct a path only if neither is advertised.
+    local vm_found=false src
+    for src in manager system; do
+        f="${RF_DIR}/${src}.json"
+        [[ -f "${f}" ]] || continue
+        link=$(rf_link "${f}" '.VirtualMedia."@odata.id"')
+        if [[ -n "${link}" ]] && rf_collection "virtualmedia-${src}" "${link}" 10; then
+            vm_found=true
+        fi
+    done
+    if [[ "${vm_found}" != "true" ]]; then
+        [[ -z "${mgr_path}" ]] || rf_collection virtualmedia-manager "${mgr_path}/VirtualMedia" 10 || true
+        [[ -z "${sys_path}" ]] || rf_collection virtualmedia-system "${sys_path}/VirtualMedia" 10 || true
+    fi
+
+    # ---- Chassis: NICs on HPE/ZT-style BMCs are only reachable here, not via the System ----
+    link=$(rf_link "${root}" '.Chassis."@odata.id" // .chassis."@odata.id"')
+    if rf_collection chassis "${link:-/redfish/v1/Chassis}" 5; then
+        for f in "${RF_DIR}"/chassis/*.json; do
+            [[ -f "${f}" ]] || continue
+            n=$(basename "${f}" .json)
+            [[ "${n}" =~ ^[0-9]+$ ]] || continue
+            rf_opt_collection "chassis/${n}-network-adapters" "${f}" '.NetworkAdapters."@odata.id"' 20
+            rf_opt_collection "chassis/${n}-pcie-devices" "${f}" '.PCIeDevices."@odata.id"' 30
+            rf_opt_get "chassis/${n}-thermal" "${f}" '.Thermal."@odata.id"'
+            rf_opt_get "chassis/${n}-power" "${f}" '.Power."@odata.id"'
+            # Dell exposes NIC PCI details only through an OEM resource under the chassis.
+            if [[ "${manufacturer}" == *Dell* ]]; then
+                link=$(rf_link "${f}" '."@odata.id"')
+                [[ -z "${link}" ]] || rf_collection "chassis/${n}-dell-nic" "${link}/Oem/Dell/DellNIC" 30 || true
+            fi
+        done
+    fi
+
+    # ---- Firmware / software inventory ----
+    link=$(rf_link "${root}" '.UpdateService."@odata.id"')
+    if [[ -n "${link}" ]] && rf_get update-service "${link}"; then
+        rf_opt_collection firmware-inventory "${RF_DIR}/update-service.json" '.FirmwareInventory."@odata.id"' 100
+        rf_opt_collection software-inventory "${RF_DIR}/update-service.json" '.SoftwareInventory."@odata.id"' 100
+    fi
+}
+
+collect_redfish_host() {
+    local ns="$1" bmh="$2" addr="$3" cred="$4" insecure="$5"
+    local RF_DIR="$6" RF_INSECURE="${insecure}" RF_BASE RF_AUTH RF_USER RF_PASS
+    local RF_SESSION_URL="" RF_SESSION_TRIED=false RF_LAST_CODE=""
+
+    local scheme="${addr%%://*}"
+    if [[ "${addr}" != *"://"* ]]; then
+        log "  ${bmh}: unparseable BMC address, skipping Redfish"
+        return 0
+    fi
+    case "${scheme}" in
+        *redfish*|idrac*|ilo5*) ;;
+        *) log "  ${bmh}: BMC type '${scheme}' has no Redfish endpoint, skipping"; return 0 ;;
+    esac
+
+    local proto="https"
+    [[ "${scheme}" == *+http ]] && proto="http"
+    local rest="${addr#*://}"
+    local authority="${rest%%/*}"
+    local sys_path=""
+    if [[ "${rest}" == */* ]]; then
+        sys_path="/${rest#*/}"
+        sys_path="${sys_path%%\?*}"
+        sys_path="${sys_path%/}"
+        [[ "${sys_path}" == /redfish/v1/Systems/* ]] || sys_path=""
+    fi
+    RF_BASE="${proto}://${authority}"
+
+    RF_USER=$(oc get secret "${cred}" -n "${ns}" -o jsonpath='{.data.username}' 2>/dev/null | base64 -d 2>/dev/null || true)
+    RF_PASS=$(oc get secret "${cred}" -n "${ns}" -o jsonpath='{.data.password}' 2>/dev/null | base64 -d 2>/dev/null || true)
+    if [[ -z "${RF_USER}" || -z "${RF_PASS}" ]]; then
+        warn "${ns}/${bmh}: BMC credentials secret '${cred}' missing or unreadable, skipping Redfish"
+        return 0
+    fi
+    local esc_user="${RF_USER//\\/\\\\}" esc_pass="${RF_PASS//\\/\\\\}"
+    esc_user="${esc_user//\"/\\\"}"
+    esc_pass="${esc_pass//\"/\\\"}"
+    RF_AUTH="user = \"${esc_user}:${esc_pass}\""
+
+    mkdir -p "${RF_DIR}"
+    log "  ${ns}/${bmh}: querying Redfish at ${RF_BASE}"
+
+    rf_collect_data "${sys_path}"
+    rf_session_logout
+}
+
+collect_redfish() {
+    local ns="$1"
+    local cluster_dir="$2"
+
+    local bmh_list bmh addr cred insecure
+    bmh_list=$(oc get baremetalhosts -n "${ns}" -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.bmc.address}{"\t"}{.spec.bmc.credentialsName}{"\t"}{.spec.bmc.disableCertificateVerification}{"\n"}{end}' 2>/dev/null || true)
+
+    while IFS=$'\t' read -r bmh addr cred insecure; do
+        [[ -n "${bmh}" ]] || continue
+        valid_name "${bmh}" || continue
+        # Isolated in a subshell: whatever goes wrong with one BMC (even an unexpected
+        # script error) must not stop the other hosts or the rest of the collection.
+        ( collect_redfish_host "${ns}" "${bmh}" "${addr}" "${cred}" "${insecure:-false}" \
+            "${cluster_dir}/redfish/${bmh}" ) || warn "${ns}/${bmh}: Redfish collection ended with an error, continuing"
+    done <<< "${bmh_list}"
+}
+
 # ---- Main ----
 log "Starting ORAN O-Cloud must-gather collection"
 log "Output directory: ${BASE_COLLECTION_PATH}"
-[[ -n "${PROVISIONING_REQUESTS}" ]] && log "ProvisioningRequests filter: ${PROVISIONING_REQUESTS}"
+if [[ -n "${PROVISIONING_REQUESTS}" ]]; then
+    log "ProvisioningRequests filter: ${PROVISIONING_REQUESTS}"
+fi
+log "Redfish collection: ${REDFISH}; secrets: $([[ "${INCLUDE_SECRETS}" == "true" ]] && echo "included in plaintext" || echo "redacted")"
 
-collect_cluster_resources
-collect_oran
-collect_o_cloud_manager
-collect_olm
-collect_acm_mce
-collect_hive
-collect_metal3
-collect_gitops
-collect_policies
-collect_provisioning_requests
-collect_assisted_service
-collect_crds
+run_step collect_cluster_resources
+run_step collect_oran
+run_step collect_o_cloud_manager
+run_step collect_olm
+run_step collect_acm_mce
+run_step collect_hive
+run_step collect_metal3
+run_step collect_gitops
+run_step collect_policies
+run_step collect_provisioning_requests
+run_step collect_assisted_service
+run_step collect_crds
 
 # Summary
 log "Collection complete. Contents:"
-find "${BASE_COLLECTION_PATH}" -type f | wc -l | xargs -I{} echo "  Total files collected: {}"
-du -sh "${BASE_COLLECTION_PATH}" | awk '{print "  Total size: " $1}'
+find "${BASE_COLLECTION_PATH}" -type f 2>/dev/null | wc -l | xargs -I{} echo "  Total files collected: {}" || true
+du -sh "${BASE_COLLECTION_PATH}" 2>/dev/null | awk '{print "  Total size: " $1}'
 
 log "ORAN O-Cloud must-gather finished successfully"
 exit 0

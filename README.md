@@ -18,7 +18,7 @@ Custom OpenShift must-gather image for troubleshooting ORAN O-Cloud Manager depl
 | **ProvisioningRequests** | Per-PR: ProvisioningRequest, ClusterInstance, ClusterDeployment, AgentClusterInstall, InfraEnv, Agents, BMH, NMStateConfigs, NodeAllocationRequests, ManagedCluster, Policies |
 | **CRDs** | Installed CRD definitions matched automatically to the types requested by the resource collectors |
 
-For each namespace: pods (with current and previous logs, last 5000 lines, including init containers), configmaps, secrets, services, endpoints, routes, deployments, statefulsets, daemonsets, replicasets, jobs, cronjobs, and events.
+For each namespace: pods (with current and previous logs, last 5000 lines, including init containers), configmaps, secrets (redacted), services, endpoints, routes, deployments, statefulsets, daemonsets, replicasets, jobs, cronjobs, and events.
 
 Namespaced CR collections span all namespaces, including NMStateConfigs and ManifestWorks, regardless of the ProvisioningRequest filter. Resources are collected from the cluster where the gather runs; this does not connect to managed clusters. Missing optional APIs do not stop collection.
 
@@ -73,6 +73,50 @@ oc adm must-gather --image=quay.io/bzhai/oran-must-gather:latest \
 
 By default, all ProvisioningRequests are auto-discovered and collected along with their associated cluster resources. Use `--provisioning-requests` to limit the per-PR directories and associated namespace collection to specific ProvisioningRequests (comma-separated names). Global CR collections still include all requests and namespaces.
 
+### Options
+
+| Flag | Description |
+|---|---|
+| `--provisioning-requests=a,b` | Only collect the named ProvisioningRequests (and their clusters) |
+| `--redfish` | Also query each BMH's BMC via Redfish (read-only GETs, see below) |
+| `--include-secrets` | Include Secret values in plaintext. **Off by default**: values are replaced with `REDACTED` |
+
+```bash
+oc adm must-gather --image=quay.io/bzhai/ztp-must-gather:latest \
+  -- /usr/bin/gather --provisioning-requests=pr1 --redfish
+```
+
+### Secrets
+
+By default every namespace's secrets are written to `secrets-redacted.json` with all values replaced by `REDACTED` (names, types and keys are kept). This needs `jq` in the image; without it only a `secrets.txt` listing is written. Pass `--include-secrets` to get full `secrets.yaml` files, and treat the output as sensitive.
+
+### Redfish collection (`--redfish`)
+
+For each BareMetalHost in the selected ProvisioningRequest cluster namespaces, the script reads `spec.bmc.address` and the BMC credentials secret and issues GET requests to the BMC. It requires the must-gather pod to be able to reach the BMC network and needs `jq`. Unreachable BMCs, non-Redfish BMCs (`ipmi://`, etc.) and missing credentials are skipped with a log message; failed requests are recorded in `redfish-errors.log`. TLS verification follows the BMH's `disableCertificateVerification`. Credentials are passed to curl via stdin and are never written to the output.
+
+**Vendor neutrality.** No vendor-specific paths are hard-coded. Resources are located by following `@odata.id` links from the service root, system, manager and chassis, so BMCs that lay things out differently (Dell iDRAC, HPE iLO, ZT/Supermicro, sushy-tools, KubeVirt-Redfish) are all handled the same way:
+
+- If the system path in the BMH address is wrong, the system is discovered from the `Systems` collection.
+- If Basic auth is rejected (401/403), the script falls back to a Redfish session token and logs the session out afterwards.
+- VirtualMedia is taken from the Manager and/or the System, whichever advertises it; `<manager>/VirtualMedia` and `<system>/VirtualMedia` are tried only if neither does.
+- NICs are collected from both the System (`EthernetInterfaces`) and the Chassis (`NetworkAdapters`, `PCIeDevices`), since some BMCs expose them only in one place. Dell's OEM `DellNIC` is added when the system manufacturer is Dell.
+- Log entries: the most recent 200 per log service (`RF_LOG_ENTRIES` to change). Handles BMCs that cap page size and return `nextLink` (Dell, newest-first), that list oldest-first (HPE, so the tail is requested with `$skip`), and that reject `$top` (retried without it).
+
+Anything a BMC doesn't implement is simply absent from the output. Collected per host under `provisioning-requests/<pr>/redfish/<bmh>/`:
+
+| Path | Content |
+|---|---|
+| `service-root.json`, `system.json` | Service root, ComputerSystem (power state, health, boot, BIOS version) |
+| `bios.json`, `bios-settings.json` | BIOS attributes and pending BIOS settings |
+| `secure-boot.json` | Secure Boot state |
+| `ethernet-interfaces/`, `storage/` | System NIC and storage controller state |
+| `chassis/` | Chassis, plus `<n>-network-adapters/`, `<n>-pcie-devices/`, `<n>-thermal`, `<n>-power`, `<n>-dell-nic/` |
+| `manager.json` | BMC manager |
+| `virtualmedia-manager/`, `virtualmedia-system/` | Virtual media (is the ISO still mounted?) |
+| `manager-logservices/`, `system-logservices/` | Log services and the latest 200 entries (SEL, Lifecycle log, IML/IEL, etc.) |
+| `firmware-inventory/`, `software-inventory/` | Firmware and software versions (first 100 components each) |
+| `redfish-errors.log` | Failed requests (404s for unimplemented resources are normal) |
+
 ## Output structure
 
 ```
@@ -100,7 +144,8 @@ must-gather/
 │       ├── nmstateconfigs.yaml
 │       ├── managedcluster.yaml
 │       ├── nodeallocationrequests.yaml
-│       └── policies.yaml
+│       ├── policies.yaml
+│       └── redfish/<bmh>/   # only with --redfish
 ├── crds/                    # Relevant CRD definitions
 └── namespaces/              # Per-namespace resources
     ├── oran-ocloud/
@@ -122,7 +167,7 @@ must-gather/
         │   ├── <pod>_<container>.log
         │   └── <pod>_<container>_previous.log
         ├── configmaps.yaml
-        ├── secrets.yaml
+        ├── secrets-redacted.json
         ├── services.yaml
         ├── endpoints.yaml
         ├── deployments.yaml
