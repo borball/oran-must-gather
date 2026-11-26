@@ -15,7 +15,7 @@ Custom OpenShift must-gather image for troubleshooting ORAN O-Cloud Manager depl
 | **Metal3/BMO** | BareMetalHosts, HardwareData, PreprovisioningImages, HostFirmwareSettings, HostFirmwareComponents, FirmwareSchemas, BMCEventSubscriptions |
 | **GitOps/ArgoCD** | ArgoCD instances, Applications, ApplicationSets, AppProjects, GitOpsClusters, Placements, PlacementDecisions, ManagedClusterSetBindings, ManagedClusterSets |
 | **Policies** | Policies, ClusterGroupUpgrades (TALM), ConfigurationPolicies, PlacementBindings, PolicySets, OperatorPolicies |
-| **ProvisioningRequests** | Per-PR: ProvisioningRequest, ClusterInstance, ClusterDeployment, AgentClusterInstall, InfraEnv, Agents, BMH, NMStateConfigs, NodeAllocationRequests, ManagedCluster, Policies |
+| **ProvisioningRequests** | Per-PR: ProvisioningRequest, ClusterInstance, ClusterDeployment, AgentClusterInstall, InfraEnv, Agents, NMStateConfigs, ManagedCluster, Policies, plus `hardware/` (NodeAllocationRequest, AllocatedNodes, and the BareMetalHosts they point at) |
 | **CRDs** | Installed CRD definitions matched automatically to the types requested by the resource collectors |
 
 For each namespace: pods (with current and previous logs, last 5000 lines, including init containers), configmaps, secrets (redacted), services, endpoints, routes, deployments, statefulsets, daemonsets, replicasets, jobs, cronjobs, and events.
@@ -92,7 +92,7 @@ By default every namespace's secrets are written to `secrets-redacted.json` with
 
 ### Redfish collection (`--redfish`)
 
-For each BareMetalHost in the selected ProvisioningRequest cluster namespaces, the script reads `spec.bmc.address` and the BMC credentials secret and issues GET requests to the BMC. It requires the must-gather pod to be able to reach the BMC network and needs `jq`. Unreachable BMCs, non-Redfish BMCs (`ipmi://`, etc.) and missing credentials are skipped with a log message; failed requests are recorded in `redfish-errors.log`. TLS verification follows the BMH's `disableCertificateVerification`. Credentials are passed to curl via stdin and are never written to the output.
+BareMetalHosts are located the way O-Cloud allocates them: the PR's NodeAllocationRequest (in the O-Cloud namespace, matched by PR name or `spec.clusterId`) is followed to its AllocatedNodes, whose `spec.hwMgrNodeNs`/`hwMgrNodeId` identify the BMH, usually in a hardware pool namespace such as `dell-xr8620t-pool` rather than the cluster namespace. BMHs found directly in the cluster namespace are queried as well. For each of these BareMetalHosts, the script reads `spec.bmc.address` and the BMC credentials secret and issues GET requests to the BMC. It requires the must-gather pod to be able to reach the BMC network and needs `jq`. Unreachable BMCs, non-Redfish BMCs (`ipmi://`, etc.) and missing credentials are skipped with a log message; failed requests are recorded in `redfish-errors.log`. TLS verification follows the BMH's `disableCertificateVerification`. Credentials are passed to curl via stdin and are never written to the output.
 
 **Vendor neutrality.** No vendor-specific paths are hard-coded. Resources are located by following `@odata.id` links from the service root, system, manager and chassis, so BMCs that lay things out differently (Dell iDRAC, HPE iLO, ZT/Supermicro, sushy-tools, KubeVirt-Redfish) are all handled the same way:
 
@@ -143,7 +143,7 @@ must-gather/
 │       ├── baremetalhosts.yaml
 │       ├── nmstateconfigs.yaml
 │       ├── managedcluster.yaml
-│       ├── nodeallocationrequests.yaml
+│       ├── hardware/        # NodeAllocationRequest, AllocatedNodes, and the BMHs they reference
 │       ├── policies.yaml
 │       └── redfish/<bmh>/   # only with --redfish
 ├── crds/                    # Relevant CRD definitions

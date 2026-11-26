@@ -73,6 +73,14 @@ if output.startswith("jsonpath="):
     elif resource == "provisioningrequests":
         for name in fixture.get("pr_names", ["pr-unresolved"]):
             print(name)
+    elif resource == "nodeallocationrequests":
+        for name in fixture.get("nars", []):
+            print(name)
+    elif resource == "allocatednodes":
+        for line in fixture.get("allocated_nodes", []):
+            print(line)
+    elif resource == "baremetalhost":
+        print(fixture.get("bmh_by_name", {}).get(args[2], ""))
     elif resource == "provisioningrequest":
         print(fixture.get("pr_clusters", {}).get(args[2], ""))
     elif resource == "baremetalhosts" and "-n" in args:
@@ -267,6 +275,39 @@ class GatherTests(unittest.TestCase):
             bmc_creds={"username": "root", "password": "x"})
         self.assertEqual(state["requests"], 0)
         self.assertFalse((output / "provisioning-requests/pr-ok/redfish").exists())
+
+
+    def test_redfish_follows_allocated_nodes_to_the_hardware_pool_namespace(self):
+        server, state = start_fake_bmc()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        port = server.server_address[1]
+        bmh = f"node1\tredfish+http://127.0.0.1:{port}/redfish/v1/Systems/1\tbmc-secret\ttrue"
+        output, calls, log = self.run_gather(
+            extra_args=["--redfish"], pr_names=["pr-ok"], pr_clusters={"pr-ok": "cl1"},
+            nars=["pr-ok"],
+            allocated_nodes=["oran-ocloud\tcl1-pool-node1\tpool\tnode1",
+                             "oran-ocloud\tcl1-bad\t../x\t../y"],
+            bmh_by_name={"node1": bmh},
+            bmc_creds={"username": "root", "password": 'p"w\\d'})
+        self.assertIn("finished successfully", log)
+        hw = output / "provisioning-requests/pr-ok/hardware"
+        for name in ("nodeallocationrequest_pr-ok.yaml", "allocatednode_cl1-pool-node1.yaml",
+                     "baremetalhost_pool_node1.yaml", "allocatednode_cl1-bad.yaml"):
+            self.assertTrue((hw / name).is_file(), name)
+        self.assertEqual(len(list(hw.glob("baremetalhost_*"))), 1)
+        self.assertIn(["get", "baremetalhost", "node1", "-n", "pool", "-o", "yaml"], calls)
+        self.assertEqual(json.loads(
+            (output / "provisioning-requests/pr-ok/redfish/node1/system.json").read_text())["Manufacturer"], "HPE")
+        self.assertEqual(len(state["deleted"]), 1)
+
+        # Without --redfish the hardware is still collected, but no BMC is contacted.
+        state["requests"] = 0
+        output, _, _ = self.run_gather(
+            pr_names=["pr-ok"], pr_clusters={"pr-ok": "cl1"}, nars=["pr-ok"],
+            allocated_nodes=["oran-ocloud\tcl1-pool-node1\tpool\tnode1"], bmh_by_name={"node1": bmh})
+        self.assertTrue((output / "provisioning-requests/pr-ok/hardware/baremetalhost_pool_node1.yaml").is_file())
+        self.assertEqual(state["requests"], 0)
 
 
 def start_fake_bmc():

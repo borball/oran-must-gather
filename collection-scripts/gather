@@ -29,6 +29,13 @@ warn() {
 
 # Best-effort execution: a failure in one collection step is reported but never
 # aborts the run. The subshell also contains unexpected errors (unset variables, etc.).
+# Like run_step, but keeps the function's stdout (used to return a value); the
+# warning goes to stderr.
+run_step_capture() {
+    ( "$@" ) || warn "step '$1' ended with an error, continuing" >&2
+    return 0
+}
+
 run_step() {
     ( "$@" ) || warn "step '$1' ended with an error, continuing"
     return 0
@@ -412,12 +419,58 @@ collect_provisioning_requests() {
         save "${pr_dir}/nmstateconfigs.yaml" oc get nmstateconfigs -n "${cluster_name}" -o yaml
         save "${pr_dir}/managedcluster.yaml" oc get managedcluster "${cluster_name}" -o yaml
         save "${pr_dir}/policies.yaml" oc get policies.policy.open-cluster-management.io -n "${cluster_name}" -o yaml
-        save "${pr_dir}/nodeallocationrequests.yaml" oc get nodeallocationrequests -n "${cluster_name}" -o yaml
+
+        # Hardware: the O-Cloud NodeAllocationRequest/AllocatedNodes live in the O-Cloud
+        # namespace, and the BMHs they reference usually sit in a hardware pool namespace,
+        # not in the cluster namespace.
+        local RF_SKIP=""
+        RF_SKIP=$(run_step_capture collect_pr_hardware "${pr_name}" "${cluster_name}" "${pr_dir}")
 
         if [[ "${REDFISH}" == "true" ]]; then
+            # Allocated BMHs first (collected above), then any BMHs in the cluster namespace.
+            local entry
+            for entry in ${RF_SKIP}; do
+                run_step collect_redfish "${entry%%/*}" "${pr_dir}" "${entry#*/}"
+            done
             run_step collect_redfish "${cluster_name}" "${pr_dir}"
         fi
     done
+}
+
+# Collects the hardware behind a ProvisioningRequest into <pr_dir>/hardware/ and prints
+# the "namespace/name" of each referenced BMH (space separated) on stdout; all logging
+# goes to stderr so the caller can capture the list.
+collect_pr_hardware() {
+    local pr_name="$1" cluster_name="$2" pr_dir="$3"
+    local hw_dir="${pr_dir}/hardware"
+    mkdir -p "${hw_dir}"
+    {
+        # NodeAllocationRequests belonging to this PR: named after it, or for this cluster.
+        local nars nar an_list an_ns an_name hw_ns hw_name seen=""
+        nars=$({
+            oc get nodeallocationrequests -A -o jsonpath='{range .items[?(@.metadata.name=="'"${pr_name}"'")]}{.metadata.name}{"\n"}{end}' 2>/dev/null || true
+            oc get nodeallocationrequests -A -o jsonpath='{range .items[?(@.spec.clusterId=="'"${cluster_name}"'")]}{.metadata.name}{"\n"}{end}' 2>/dev/null || true
+        } | sort -u)
+
+        for nar in ${nars}; do
+            valid_name "${nar}" || continue
+            save "${hw_dir}/nodeallocationrequest_${nar}.yaml" oc get nodeallocationrequests -A --field-selector "metadata.name=${nar}" -o yaml
+
+            an_list=$(oc get allocatednodes -A -o jsonpath='{range .items[?(@.spec.nodeAllocationRequest=="'"${nar}"'")]}{.metadata.namespace}{"\t"}{.metadata.name}{"\t"}{.spec.hwMgrNodeNs}{"\t"}{.spec.hwMgrNodeId}{"\n"}{end}' 2>/dev/null || true)
+            while IFS=$'\t' read -r an_ns an_name hw_ns hw_name; do
+                [[ -n "${an_name}" ]] || continue
+                valid_name "${an_ns}" && valid_name "${an_name}" &&
+                    save "${hw_dir}/allocatednode_${an_name}.yaml" oc get allocatednode "${an_name}" -n "${an_ns}" -o yaml
+                if valid_name "${hw_ns}" && valid_name "${hw_name}"; then
+                    save "${hw_dir}/baremetalhost_${hw_ns}_${hw_name}.yaml" oc get baremetalhost "${hw_name}" -n "${hw_ns}" -o yaml
+                    [[ " ${seen} " == *" ${hw_ns}/${hw_name} "* ]] || seen="${seen} ${hw_ns}/${hw_name}"
+                fi
+            done <<< "${an_list}"
+        done
+        echo "${seen# }" > "${hw_dir}/.bmh-list"
+    } >&2
+    cat "${hw_dir}/.bmh-list"
+    rm -f "${hw_dir}/.bmh-list"
 }
 
 collect_o_cloud_manager() {
@@ -798,13 +851,24 @@ collect_redfish_host() {
 collect_redfish() {
     local ns="$1"
     local cluster_dir="$2"
+    local only="${3:-}"   # optional: a single BMH name; otherwise all BMHs in the namespace
 
+    local fields='{.metadata.name}{"\t"}{.spec.bmc.address}{"\t"}{.spec.bmc.credentialsName}{"\t"}{.spec.bmc.disableCertificateVerification}{"\n"}'
     local bmh_list bmh addr cred insecure
-    bmh_list=$(oc get baremetalhosts -n "${ns}" -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.bmc.address}{"\t"}{.spec.bmc.credentialsName}{"\t"}{.spec.bmc.disableCertificateVerification}{"\n"}{end}' 2>/dev/null || true)
+    if [[ -n "${only}" ]]; then
+        valid_name "${only}" || return 0
+        bmh_list=$(oc get baremetalhost "${only}" -n "${ns}" -o jsonpath="${fields}" 2>/dev/null || true)
+    else
+        bmh_list=$(oc get baremetalhosts -n "${ns}" -o jsonpath="{range .items[*]}${fields}{end}" 2>/dev/null || true)
+    fi
 
     while IFS=$'\t' read -r bmh addr cred insecure; do
         [[ -n "${bmh}" ]] || continue
         valid_name "${bmh}" || continue
+        # Skip hosts already handled through the AllocatedNode references.
+        if [[ -z "${only}" && " ${RF_SKIP:-} " == *" ${ns}/${bmh} "* ]]; then
+            continue
+        fi
         # Isolated in a subshell: whatever goes wrong with one BMC (even an unexpected
         # script error) must not stop the other hosts or the rest of the collection.
         ( collect_redfish_host "${ns}" "${bmh}" "${addr}" "${cred}" "${insecure:-false}" \
