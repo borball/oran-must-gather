@@ -41,10 +41,19 @@ Namespaced CR collections span all namespaces, including NMStateConfigs and Mani
 
 ## Build
 
-```bash
-make build IMAGE_REPO=quay.io/bzhai/oran-must-gather
+The image targets `linux/amd64` by default (what OpenShift hubs run), even when built on an arm64 Mac.
 
+```bash
+# linux/amd64 (default)
+make build IMAGE_REPO=quay.io/bzhai/oran-must-gather
 make push IMAGE_REPO=quay.io/bzhai/oran-must-gather
+
+# linux/arm64 (e.g. to run natively on an Apple Silicon Mac); tagged <tag>-arm64
+make build-arm64 IMAGE_REPO=quay.io/bzhai/oran-must-gather
+make push-arm64 IMAGE_REPO=quay.io/bzhai/oran-must-gather
+
+# any other platform
+make build PLATFORM=linux/ppc64le
 ```
 
 ## Usage
